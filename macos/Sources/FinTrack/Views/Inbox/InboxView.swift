@@ -21,7 +21,9 @@ struct InboxView: View {
 
     /// ⌘/⇧-click selects several; one selected shows its detail and takes the keyboard shortcuts.
     @State private var selection = Set<String>()
+    /// What's typed; `query` follows it once typing pauses, so the list isn't rebuilt on every key.
     @State private var search = ""
+    @State private var query = ""
     @State private var pickingForSelection = false
     @State private var editing: EditorTarget?
     @State private var picking: Transaction?
@@ -83,7 +85,8 @@ struct InboxView: View {
             }
         }
         .toolbar {
-            sortAndFilter(accounts: accounts.filter { account in all.contains { $0.sourceAccountID == account.id } })
+            let withPending = Set(all.compactMap(\.sourceAccountID))
+            sortAndFilter(accounts: accounts.filter { withPending.contains($0.id) })
             SyncButton()
             Button("Categorise with AI", systemImage: "sparkles") { categoriseWithAI(pending) }
                 .labelStyle(.titleAndIcon)
@@ -98,6 +101,11 @@ struct InboxView: View {
             focus = .list
         }
         .searchable(text: $search, placement: .toolbar, prompt: "Search the inbox")
+        .task(id: search) {
+            guard !search.isEmpty else { query = ""; return }
+            try? await Task.sleep(for: .milliseconds(150))
+            if !Task.isCancelled { query = search }
+        }
         .onChange(of: app.inboxAIRequest) { categoriseWithAI(pending) }
         .onSubmit(of: .search) { focus = .list }
         .onChange(of: pending.map(\.id)) { old, new in
@@ -160,7 +168,7 @@ struct InboxView: View {
     // MARK: Sort and filter
 
     private var isFiltered: Bool { direction != .all || !accountFilter.isEmpty }
-    private var isNarrowed: Bool { isFiltered || !search.trimmingCharacters(in: .whitespaces).isEmpty }
+    private var isNarrowed: Bool { isFiltered || !query.trimmingCharacters(in: .whitespaces).isEmpty }
 
     private func showAll() {
         direction = .all
@@ -169,29 +177,26 @@ struct InboxView: View {
     }
 
     private func arranged(_ all: [Transaction]) -> [Transaction] {
-        let query = search.trimmingCharacters(in: .whitespaces)
-        let filtered = all.filter { transaction in
+        // Sorting thousands of rows is the slow part, so the order is kept until the data changes;
+        // filtering afterwards preserves it. `all` is oldest first, and ties keep date order.
+        let sorted = ledger.memoised("inbox sorted \(sort.rawValue)") { () -> [Transaction] in
+            switch sort {
+            case .oldest: all
+            case .newest: all.reversed()
+            case .largest: all.sorted { abs($0.amountCents) > abs($1.amountCents) }
+            case .smallest: all.sorted { abs($0.amountCents) < abs($1.amountCents) }
+            case .description: all.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+            }
+        }
+        // Your description, the bank's, the account, the date, or the amount ("45.20").
+        let needle = Ledger.searchNeedle(query)
+        let keys = needle.isEmpty ? [:] : ledger.pendingSearchKeys()
+        guard !needle.isEmpty || isFiltered else { return sorted }
+        return sorted.filter { transaction in
             (accountFilter.isEmpty || transaction.sourceAccountID == accountFilter)
                 && (direction == .all || transaction.isMoneyOut == (direction == .out))
-                && (query.isEmpty || Self.matches(transaction, query))
+                && (needle.isEmpty || keys[transaction.id].map { Ledger.key($0, contains: needle) } == true)
         }
-        // `all` is oldest first; the others keep date order among equals.
-        return switch sort {
-        case .oldest: filtered
-        case .newest: filtered.reversed()
-        case .largest: filtered.sorted { abs($0.amountCents) > abs($1.amountCents) }
-        case .smallest: filtered.sorted { abs($0.amountCents) < abs($1.amountCents) }
-        case .description: filtered.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
-        }
-    }
-
-    /// Description (yours or the bank's), account, date, or amount ("45.20").
-    private static func matches(_ transaction: Transaction, _ query: String) -> Bool {
-        transaction.title.localizedCaseInsensitiveContains(query)
-            || transaction.rawDescription.localizedCaseInsensitiveContains(query)
-            || (transaction.sourceAccountName ?? "").localizedCaseInsensitiveContains(query)
-            || transaction.date.contains(query)
-            || Money.plain(abs(transaction.amountCents)).contains(query)
     }
 
     private func sortAndFilter(accounts: [Account]) -> some View {
@@ -420,55 +425,11 @@ struct InboxView: View {
 
                 NotesAndTax(transaction: transaction) { focus = .list }
                     .id(transaction.id)
-                ReceiptsStrip(transactionID: transaction.id)
-
-                GroupBox {
-                    VStack(alignment: .leading, spacing: 8) {
-                        if shortcuts.isEmpty {
-                            Text("No shortcuts yet. Make some in Shortcuts (⌘4) — e.g. G for Groceries — then categorise with one key.")
-                                .foregroundStyle(.secondary)
-                        }
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), alignment: .leading)], alignment: .leading, spacing: 8) {
-                            ForEach(shortcuts) { shortcut in
-                                Button {
-                                    claim(transaction, as: shortcut.accountID)
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        KeyCap(key: shortcut.key)
-                                        Text(shortcut.name).lineLimit(1)
-                                    }
-                                }
-                                .buttonStyle(.plain)
-                                .help("Click or press \(shortcut.key.uppercased())")
-                            }
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(4)
-                } label: {
-                    Text("Shortcuts")
+                if !ledger.attachments(for: transaction.id).isEmpty {
+                    ReceiptsStrip(transactionID: transaction.id)
                 }
-
-                Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 6) {
-                    hint("/", "say where it went (or came from) by typing")
-                    hint("E", "open the editor — split across categories")
-                    hint("R", "rename")
-                    hint("J K", "next / previous")
-                    hint("U", "undo")
-                    hint("X", "delete")
-                    hint("⌘V", "paste a receipt")
-                }
-                .font(.callout)
-                .foregroundStyle(.secondary)
             }
             .padding(24)
-        }
-    }
-
-    private func hint(_ key: String, _ text: String) -> some View {
-        GridRow {
-            HStack(spacing: 3) { ForEach(key.split(separator: " ").map(String.init), id: \.self) { KeyCap(key: $0) } }
-            Text(text)
         }
     }
 }

@@ -244,7 +244,106 @@ enum Schema {
             PRIMARY KEY (out_id, in_id)
         );
         """,
+        """
+        -- SQLite doesn't index foreign keys itself; without one, deleting a parent row (or filtering
+        -- on the column) scans the whole child table. Every foreign key now has one.
+        CREATE INDEX accounts_type ON accounts (type);
+        CREATE INDEX transactions_deduction ON transactions (deduction_code);
+        CREATE INDEX transfer_rejections_in ON transfer_rejections (in_id);
+
+        -- Per-account reads go by date (balances, first/last date, interest, matching CSV rows), so
+        -- index the pair rather than the account alone.
+        DROP INDEX transactions_source;
+        CREATE INDEX transactions_source_date ON transactions (source_account_id, date);
+        """,
+        iCloudSync,
     ]
+
+    /// Row-level iCloud sync (`Sync/`). Each synced row becomes one CloudKit record named
+    /// `Type:key`; a transaction's entries and AI mark, and a feed's rates, travel inside their
+    /// parent's record so a transaction always arrives balanced. Triggers stamp `modified_at` (for
+    /// last-writer-wins) and queue the record name in `sync_pending`, except while remote changes are
+    /// being applied (`sync_meta.applying`). Existing rows are all queued, so the first sync uploads them.
+    /// Written out once here, so later changes to the sync code can't alter this migration.
+    private static let iCloudSync: String = {
+        let synced: [(table: String, type: String, key: [String])] = [
+            ("account_groups", "AccountGroup", ["id"]),
+            ("accounts", "Account", ["id"]),
+            ("shortcuts", "Shortcut", ["id"]),
+            ("interest_terms", "InterestTerm", ["id"]),
+            ("bank_feeds", "BankFeed", ["remote_id"]),
+            ("transactions", "Transaction", ["id"]),
+            ("attachments", "Attachment", ["id"]),
+            ("transfers", "Transfer", ["out_id"]),
+            ("transfer_rejections", "TransferRejection", ["out_id", "in_id"]),
+        ]
+        // Child rows stamp and queue their parent instead.
+        let children: [(table: String, parent: String, parentKey: String, column: String)] = [
+            ("entries", "transactions", "id", "transaction_id"),
+            ("ai_categorisations", "transactions", "id", "transaction_id"),
+            ("bank_feed_rates", "bank_feeds", "remote_id", "remote_id"),
+        ]
+        let now = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
+        let local = "NOT EXISTS (SELECT 1 FROM sync_meta WHERE key = 'applying')"
+        func name(_ type: String, _ key: [String], _ row: String) -> String {
+            "'\(type):' || " + key.map { "\(row).\($0)" }.joined(separator: " || ':' || ")
+        }
+
+        var sql = """
+            -- Record names waiting to go up. AUTOINCREMENT so a re-queued name always sorts after
+            -- what's already been handed to the sync engine.
+            CREATE TABLE sync_pending (
+                seq  INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE
+            );
+            -- CloudKit's system fields (change tag) for each record we've seen, to save over it.
+            CREATE TABLE sync_records (
+                name          TEXT PRIMARY KEY,
+                system_fields BLOB NOT NULL
+            );
+            -- Incoming records that can't apply yet, usually because a parent hasn't arrived.
+            CREATE TABLE sync_deferred (
+                name   TEXT PRIMARY KEY,
+                record TEXT NOT NULL
+            );
+            -- The sync engine's saved state, and the `applying` flag the triggers check.
+            CREATE TABLE sync_meta (
+                key   TEXT PRIMARY KEY,
+                value BLOB
+            );
+
+            """
+        for (table, type, key) in synced {
+            sql += """
+                ALTER TABLE \(table) ADD COLUMN modified_at TEXT;
+                UPDATE \(table) SET modified_at = \(now);
+                INSERT INTO sync_pending (name) SELECT \(name(type, key, table)) FROM \(table);
+                CREATE TRIGGER \(table)_sync_insert AFTER INSERT ON \(table) WHEN \(local) BEGIN
+                    UPDATE \(table) SET modified_at = \(now) WHERE rowid = NEW.rowid;
+                    INSERT OR REPLACE INTO sync_pending (name) VALUES (\(name(type, key, "NEW")));
+                END;
+                CREATE TRIGGER \(table)_sync_update AFTER UPDATE ON \(table) WHEN \(local) BEGIN
+                    UPDATE \(table) SET modified_at = \(now) WHERE rowid = NEW.rowid;
+                    INSERT OR REPLACE INTO sync_pending (name) VALUES (\(name(type, key, "NEW")));
+                END;
+                CREATE TRIGGER \(table)_sync_delete AFTER DELETE ON \(table) WHEN \(local) BEGIN
+                    INSERT OR REPLACE INTO sync_pending (name) VALUES (\(name(type, key, "OLD")));
+                END;
+
+                """
+        }
+        for (table, parent, parentKey, column) in children {
+            for (event, row) in [("insert", "NEW"), ("update", "NEW"), ("delete", "OLD")] {
+                sql += """
+                    CREATE TRIGGER \(table)_sync_\(event) AFTER \(event.uppercased()) ON \(table) WHEN \(local) BEGIN
+                        UPDATE \(parent) SET modified_at = \(now) WHERE \(parentKey) = \(row).\(column);
+                    END;
+
+                    """
+            }
+        }
+        return sql
+    }()
 
     static func migrate(_ db: Database) throws {
         let current = db.userVersion

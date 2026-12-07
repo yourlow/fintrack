@@ -6,6 +6,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate()
+        // Lets iCloud tell the sync engine when the other device has changed something.
+        NSApp.registerForRemoteNotifications()
     }
 }
 
@@ -14,6 +16,8 @@ struct FinTrackApp: App {
     @NSApplicationDelegateAdaptor private var appDelegate: AppDelegate
     @State private var app = AppState()
     @State private var bankSync = BankSync()
+    @State private var cloudSync = CloudSync()
+    @Environment(\.scenePhase) private var scenePhase
     @State private var opened = Result { try Ledger.openDefault() }
 
     var body: some Scene {
@@ -24,6 +28,9 @@ struct FinTrackApp: App {
                     .environment(ledger)
                     .environment(app)
                     .environment(bankSync)
+                    .environment(cloudSync)
+                    .task { cloudSync.start(ledger) }
+                    .onChange(of: scenePhase) { if scenePhase == .active { Task { await cloudSync.syncNow() } } }
             case .failure(let error):
                 ContentUnavailableView("Couldn't open the database", systemImage: "exclamationmark.triangle",
                                        description: Text(error.localizedDescription))

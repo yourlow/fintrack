@@ -36,8 +36,12 @@ final class Database {
         }
     }
 
-    /// Runs one statement. Parameters may be String, Int, Bool or nil.
+    /// Runs one statement. Parameters may be String, Int, Bool, Data or nil.
     func run(_ sql: String, _ parameters: Any?...) throws {
+        try run(sql, parameters: parameters)
+    }
+
+    func run(_ sql: String, parameters: [Any?]) throws {
         let statement = try prepare(sql, parameters)
         defer { sqlite3_finalize(statement) }
         let result = sqlite3_step(statement)
@@ -45,6 +49,10 @@ final class Database {
     }
 
     func query<T>(_ sql: String, _ parameters: Any?..., map: (Row) throws -> T) throws -> [T] {
+        try query(sql, parameters: parameters, map: map)
+    }
+
+    func query<T>(_ sql: String, parameters: [Any?], map: (Row) throws -> T) throws -> [T] {
         let statement = try prepare(sql, parameters)
         defer { sqlite3_finalize(statement) }
         var results: [T] = []
@@ -85,6 +93,8 @@ final class Database {
             case let value as String: sqlite3_bind_text(statement, index, value, -1, SQLITE_TRANSIENT)
             case let value as Int: sqlite3_bind_int64(statement, index, Int64(value))
             case let value as Bool: sqlite3_bind_int64(statement, index, value ? 1 : 0)
+            case let value as Data:
+                _ = value.withUnsafeBytes { sqlite3_bind_blob(statement, index, $0.baseAddress, Int32($0.count), SQLITE_TRANSIENT) }
             default:
                 sqlite3_finalize(statement)
                 throw SQLiteError(message: "Unsupported parameter \(String(describing: parameter))")
@@ -107,5 +117,17 @@ struct Row {
     func string(_ column: Int32) -> String { optionalString(column) ?? "" }
     func optionalString(_ column: Int32) -> String? {
         sqlite3_column_text(statement, column).map { String(cString: $0) }
+    }
+    func data(_ column: Int32) -> Data? {
+        guard let bytes = sqlite3_column_blob(statement, column) else { return nil }
+        return Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, column)))
+    }
+    /// The column as Int, String or nil, whichever SQLite holds.
+    func value(_ column: Int32) -> Any? {
+        switch sqlite3_column_type(statement, column) {
+        case SQLITE_NULL: nil
+        case SQLITE_INTEGER: int(column)
+        default: string(column)
+        }
     }
 }

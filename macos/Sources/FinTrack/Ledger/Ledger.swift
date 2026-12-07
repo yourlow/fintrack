@@ -17,11 +17,25 @@ final class Ledger {
     init(url: URL) throws {
         self.url = url
         db = try Database(path: url.path)
+        // Before changing an existing database's shape, keep a copy beside it.
+        let version = db.userVersion
+        if version > 0, version < Schema.migrations.count {
+            let stamp = Date().formatted(.verbatim("\(year: .defaultDigits)\(month: .twoDigits)\(day: .twoDigits)-\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased))\(minute: .twoDigits)\(second: .twoDigits)",
+                                                   timeZone: .current, calendar: .current))
+            let backup = url.deletingLastPathComponent().appending(path: "fintrack-backup-\(stamp)-before-v\(Schema.migrations.count).sqlite")
+            try db.run("VACUUM INTO ?", backup.path)
+        }
         try Schema.migrate(db)
+        // Refreshes the query planner's statistics when they're stale; cheap when they aren't.
+        try? db.execute("PRAGMA optimize")
         removeOrphanedAttachmentFiles()
     }
 
     static func openDefault() throws -> Ledger {
+        // For trying a build against a scratch database instead of the real one.
+        if let path = ProcessInfo.processInfo.environment["FINTRACK_DATABASE"] {
+            return try Ledger(url: URL(fileURLWithPath: path))
+        }
         let folder = URL.applicationSupportDirectory.appending(path: "FinTrack", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         return try Ledger(url: folder.appending(path: "fintrack.sqlite"))
@@ -32,7 +46,13 @@ final class Ledger {
         do { try body() } catch { errorMessage = error.localizedDescription }
     }
 
-    func changed() { revision += 1 }
+    /// Told after every write, local or synced in; iCloud sync uses it to pick up queued rows.
+    @ObservationIgnored var onChange: (() -> Void)?
+
+    func changed() {
+        revision += 1
+        onChange?()
+    }
 
     /// Results of reads since the last write. Views call reads in every `body`, and the inbox redraws
     /// on each keypress, so repeating a query is wasted work until something actually changes.

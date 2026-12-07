@@ -19,6 +19,12 @@ struct RootView: View {
                         .tag(screen)
                 }
             }
+            .safeAreaInset(edge: .bottom) {
+                SyncStatusView()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 8)
+            }
             .navigationSplitViewColumnWidth(min: 170, ideal: 190)
         } detail: {
             switch app.screen {

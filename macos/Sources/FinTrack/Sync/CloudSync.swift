@@ -26,13 +26,17 @@ final class CloudSync {
 
     private(set) var status: Status = .idle
     /// The last problem, shown quietly until a later sync goes through.
-    private(set) var problem: String?
+    private(set) var problem: String? {
+        didSet { if let problem { FileHandle.standardError.write(Data("Sync problem: \(problem)\n".utf8)) } }
+    }
     private(set) var lastSynced: Date?
     /// Local changes not yet confirmed by iCloud, and incoming ones waiting for a parent.
     private(set) var waiting = 0
     private(set) var parked = 0
 
     @ObservationIgnored private var engine: CKSyncEngine?
+    /// The engine only holds its delegate weakly, so it's kept here for as long as the engine runs.
+    @ObservationIgnored private var engineDelegate: SyncEngineDelegate?
     @ObservationIgnored private var ledger: Ledger?
     @ObservationIgnored private var container: CKContainer?
     /// The highest `sync_pending.seq` handed to the engine.
@@ -51,8 +55,10 @@ final class CloudSync {
         let container = CKContainer(identifier: Self.containerID)
         self.container = container
         let saved = ledger.syncMeta(Self.stateKey).flatMap { try? JSONDecoder().decode(CKSyncEngine.State.Serialization.self, from: $0) }
+        let delegate = SyncEngineDelegate(sync: self)
+        engineDelegate = delegate
         let engine = CKSyncEngine(.init(database: container.privateCloudDatabase, stateSerialization: saved,
-                                        delegate: SyncEngineDelegate(sync: self)))
+                                        delegate: delegate))
         self.engine = engine
         if ledger.syncMeta(Self.zoneReadyKey) == nil { engine.state.add(pendingDatabaseChanges: [.saveZone(Self.zone)]) }
         ledger.onChange = { [weak self] in MainActor.assumeIsolated { self?.queueLocalChanges() } }
@@ -96,10 +102,11 @@ final class CloudSync {
             problem = error.localizedDescription
         }
         refreshCounts()
-        // Don't wait on the engine's own schedule: it never sent anything in quick-nihongo.
-        Task {
-            do { try await engine.sendChanges() } catch { problem = Self.describe(error) }
-            refreshCounts()
+        // Send now rather than on the engine's own schedule. Detached because this can run inside a
+        // delegate callback, and CKSyncEngine traps if a task started there awaits it.
+        Task.detached { @MainActor [weak self] in
+            do { try await engine.sendChanges() } catch { self?.problem = Self.describe(error) }
+            self?.refreshCounts()
         }
     }
 
